@@ -1,0 +1,7 @@
+{
+  "uuid": "ucp-active-window@ucp.local",
+  "name": "UCP Active Window",
+  "description": "Pushes the focused window to the universal copy/paste agent (org.kde.kwin.Scripted).",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

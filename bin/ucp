@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# ucp — universal copy/cut/paste with terminal awareness.
+#
+#   ucp copy | cut | paste
+#
+# KDE (KWin): asks ucp-agent (fed by the KWin bridge script) which window
+# is focused. GNOME: asks ucp-active, which reads the accessibility bus,
+# and falls back to ucp-agent when the optional GNOME Shell bridge is
+# installed. If it is a terminal it sends Ctrl+Shift+C/X/V, otherwise
+# Ctrl+C/X/V, through the uinput-based ucp-inject helper.
+#
+# Env overrides:
+#   UCP_DRYRUN=1         print the chord, do not inject
+#   UCP_ACTIVE_OVERRIDE  set active window JSON (testing)
+#   UCP_INJECT           command used instead of ucp-inject (testing)
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(dirname "$BIN_DIR")"
+
+AGENT_BIN="$BIN_DIR/ucp-agent"
+ACTIVE_BIN="$BIN_DIR/ucp-active"
+INJECT_BIN="$BIN_DIR/ucp-inject"
+BRIDGE_DIR="$ROOT_DIR/kwin/ucp-active-window/contents/code"
+SERVICE="org.kde.kwin.Scripted"
+PATH_OBJ="/Bridge"
+IFACE="org.kde.kwin.Scripted.Bridge"
+
+cmd="${1:-copy}"
+case "$cmd" in
+    copy|cut|paste) ;;
+    *) echo "uso: ucp copy|cut|paste" >&2; exit 2 ;;
+esac
+
+TERMINAL_TOKENS="ptyxis org.gnome.ptyxis gnome-terminal gnome-console org.gnome.console kgx konsole xterm uxterm rxvt urxvt alacritty kitty wezterm foot tilix terminator termite xfce4-terminal cool-retro-term qterminal lxterminal deepin-terminal sakura terminology tabby warp ghostty blackbox eterm st- stterm"
+
+is_terminal() {
+    local text
+    for text in "$@"; do
+        [[ -n "$text" ]] || continue
+        text="$(printf '%s' "$text" | tr 'A-Z' 'a-z')"
+        for t in $TERMINAL_TOKENS; do
+            case "$text" in
+                *"$t"*) return 0 ;;
+            esac
+        done
+    done
+    return 1
+}
+
+is_kde() {
+    case "${XDG_CURRENT_DESKTOP:-}${KDE_FULL_SESSION:-}" in
+        *KDE*|*kde*|*Plasma*|*plasma*|true) return 0 ;;
+    esac
+    return 1
+}
+
+desktop_is_wayland() {
+    [[ "${XDG_SESSION_TYPE:-}" == "wayland" || -n "${WAYLAND_DISPLAY:-}" ]]
+}
+
+dbus_str() {
+    timeout 1 dbus-send --session --print-reply --dest="$SERVICE" "$PATH_OBJ" "$IFACE.$1" 2>/dev/null \
+        | sed -n 's/^[[:space:]]*string "\(.*\)"/\1/p' | head -1
+}
+
+get_agent_json() {
+    dbus_str GetActive 2>/dev/null || true
+}
+
+ensure_kde_agent() {
+    if ! pgrep -f "$AGENT_BIN" >/dev/null 2>&1; then
+        "$AGENT_BIN" -d >/dev/null 2>&1 || true
+        sleep 0.3
+    fi
+}
+
+ensure_kde_bridge() {
+    local loaded
+    loaded="$(timeout 1 dbus-send --session --print-reply --dest=org.kde.KWin /Scripting \
+        org.kde.kwin.Scripting.isScriptLoaded string:ucp-active-window 2>/dev/null \
+        | grep -c 'boolean true' || true)"
+    if [[ "$loaded" == "0" ]]; then
+        timeout 1 dbus-send --session --dest=org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript \
+            string:"$BRIDGE_DIR/main.js" string:ucp-active-window >/dev/null 2>&1 || true
+        timeout 1 dbus-send --session --dest=org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1 || true
+        sleep 0.3
+    fi
+}
+
+refresh_kde_active() {
+    local tmpjs plugin
+    tmpjs="/tmp/ucp-refresh-$$.js"
+    plugin="ucp-refresh-$$"
+    [[ -r "$BRIDGE_DIR/refresh.js" ]] || return 1
+    cp "$BRIDGE_DIR/refresh.js" "$tmpjs" 2>/dev/null || return 1
+    timeout 1 dbus-send --session --dest=org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript \
+        string:"$tmpjs" string:"$plugin" >/dev/null 2>&1 || true
+    timeout 1 dbus-send --session --dest=org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1 || true
+    sleep 0.3
+    timeout 1 dbus-send --session --dest=org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript \
+        string:"$plugin" >/dev/null 2>&1 || true
+    rm -f "$tmpjs"
+}
+
+get_active_json() {
+    local json=""
+
+    if [[ -n "${UCP_ACTIVE_OVERRIDE:-}" ]]; then
+        printf '%s' "$UCP_ACTIVE_OVERRIDE"
+        return 0
+    fi
+
+    if command -v dbus-send >/dev/null 2>&1; then
+        json="$(get_agent_json)"
+    fi
+
+    if is_kde; then
+        if [[ -z "$json" || "$json" == "{}" ]]; then
+            ensure_kde_agent
+            ensure_kde_bridge
+            json="$(get_agent_json)"
+        fi
+        if [[ -z "$json" || "$json" == "{}" ]]; then
+            refresh_kde_active || true
+            json="$(get_agent_json)"
+        fi
+    fi
+
+    if [[ -z "$json" || "$json" == "{}" ]]; then
+        if [[ -x "$ACTIVE_BIN" ]]; then
+            # AT-SPI can briefly fail while an application is closing; a
+            # couple of retries remove most of that flakiness.
+            for _try in 1 2 3; do
+                json="$("$ACTIVE_BIN" 2>/dev/null || true)"
+                [[ -n "$json" && "$json" != "{}" ]] && break
+                sleep 0.15
+            done
+        fi
+    fi
+
+    printf '%s' "$json"
+}
+
+json_get() {
+    local key="$1" data="$2"
+    printf '%s' "$data" \
+        | sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+        | head -1
+}
+
+json_true() {
+    local key="$1" data="$2"
+    printf '%s' "$data" | grep -Eq "\"$key\"[[:space:]]*:[[:space:]]*true"
+}
+
+json="$(get_active_json)"
+cls="$(json_get resourceClass "$json")"
+caption="$(json_get caption "$json")"
+term=0
+if json_true isTerminal "$json" || is_terminal "$cls" "$caption"; then
+    term=1
+fi
+
+# Last-resort X11 detection (never on Wayland: xdotool can return a stale
+# XWayland window that is not the actual focused application).
+if [[ -z "$cls" ]] && ! desktop_is_wayland; then
+    if command -v xdotool >/dev/null 2>&1; then
+        wid="$(xdotool getactivewindow 2>/dev/null || true)"
+        if [[ -n "$wid" ]]; then
+            cls="$(xprop -id "$wid" WM_CLASS 2>/dev/null | sed -n 's/.*"\([^"]*\)"$/\1/p' | tr -d ' ')"
+            is_terminal "$cls" && term=1
+        fi
+    fi
+fi
+
+if [[ -z "$cls" ]]; then
+    if [[ "${UCP_DRYRUN:-0}" == "1" ]]; then
+        printf 'class=none cmd=%s chord=unknown\n' "$cmd"
+        exit 0
+    fi
+    echo "ucp: não foi possível detectar a janela ativa." >&2
+    echo "     Abortando para não enviar Ctrl+C para um terminal." >&2
+    echo "     Dica: faça login novamente para ativar a ponte do GNOME." >&2
+    exit 1
+fi
+
+if [[ "$term" == "1" ]]; then
+    case "$cmd" in
+        copy) chord="ctrl shift c" ;;
+        cut) chord="ctrl shift x" ;;
+        paste) chord="ctrl shift v" ;;
+    esac
+else
+    case "$cmd" in
+        copy) chord="ctrl c" ;;
+        cut) chord="ctrl x" ;;
+        paste) chord="ctrl v" ;;
+    esac
+fi
+
+if [[ "${UCP_DRYRUN:-0}" == "1" ]]; then
+    printf 'class=%s cmd=%s chord=%s\n' "${cls:-none}" "$cmd" "$chord"
+    exit 0
+fi
+
+if [[ -n "${UCP_INJECT:-}" ]]; then
+    # Intentionally word-split: the override is a command plus arguments.
+    # shellcheck disable=SC2086
+    exec $UCP_INJECT $chord
+fi
+
+if [[ -x "$INJECT_BIN" && -w /dev/uinput ]]; then
+    exec "$INJECT_BIN" $chord
+fi
+
+if ! desktop_is_wayland && command -v xdotool >/dev/null 2>&1; then
+    exec xdotool key --clearmodifiers $chord
+fi
+
+if [[ ! -w /dev/uinput ]]; then
+    echo "ucp: /dev/uinput não está acessível. Rode ./install.sh e faça logout/login" >&2
+    echo "     (ou adicione seu usuário ao grupo 'input')." >&2
+else
+    echo "ucp: ucp-inject não encontrado." >&2
+fi
+exit 1

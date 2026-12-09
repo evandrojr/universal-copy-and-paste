@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""ucp-active - report the currently focused application as JSON.
+
+The KDE implementation of UCP gets this information from a KWin script.
+GNOME does not expose a supported "active window" D-Bus API to normal
+clients (org.gnome.Shell.Eval and Introspect are restricted), so on GNOME
+we use the accessibility bus (AT-SPI), which is the same information the
+screen reader uses.
+
+Order of preference:
+  1. UCP_ACTIVE_OVERRIDE (testing)
+  2. ucp-agent (KDE bridge / optional GNOME extension)
+  3. AT-SPI focused application
+  4. X11 fallback (xdotool + xprop), when running under XWayland/X11
+
+Output is a single JSON object:
+  {"resourceClass": "...", "caption": "...", "isTerminal": true|false, "source": "..."}
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+TERMINAL_TOKENS = (
+    "ptyxis",
+    "org.gnome.ptyxis",
+    "gnome-terminal",
+    "gnome-console",
+    "org.gnome.console",
+    "kgx",
+    "konsole",
+    "xterm",
+    "uxterm",
+    "rxvt",
+    "urxvt",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "foot",
+    "tilix",
+    "terminator",
+    "termite",
+    "xfce4-terminal",
+    "cool-retro-term",
+    "qterminal",
+    "lxterminal",
+    "deepin-terminal",
+    "sakura",
+    "terminology",
+    "tabby",
+    "warp",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "com.raggesilver.blackbox",
+    "blackbox",
+    "eterm",
+    "st-",
+    "stterm",
+)
+
+# Accessibility applications that are not useful as "the focused app".
+SKIP_APPS = {
+    "gnome-shell",
+    "ibus-extension-gtk3",
+    "update-notifier",
+    "evolution-alarm-notify",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-gnome",
+    "gjs",
+}
+
+
+def is_terminal(*names):
+    for name in names:
+        if not name:
+            continue
+        text = str(name).lower()
+        for token in TERMINAL_TOKENS:
+            if token in text:
+                return True
+    return False
+
+
+def _clean(value):
+    return value if isinstance(value, str) else ""
+
+
+def from_agent():
+    """Ask ucp-agent (KDE, or the optional GNOME Shell bridge)."""
+    try:
+        import dbus
+    except Exception:
+        return None
+
+    try:
+        bus = dbus.SessionBus()
+        obj = bus.get_object(
+            "org.kde.kwin.Scripted",
+            "/Bridge",
+            introspect=False,
+        )
+        iface = dbus.Interface(obj, "org.kde.kwin.Scripted.Bridge")
+        raw = str(iface.GetActive(timeout=1.0))
+    except Exception:
+        return None
+
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not data.get("resourceClass") and not data.get("isTerminal"):
+        return None
+    data["source"] = "agent"
+    return data
+
+
+def _find_focused(node, depth=0, max_depth=25):
+    """Return the first descendant (or the node itself) with STATE_FOCUSED."""
+    if depth > max_depth:
+        return None
+    try:
+        state = node.getState()
+        if state.contains(pyatspi.STATE_DEFUNCT):
+            return None
+        if state.contains(pyatspi.STATE_FOCUSED):
+            return node
+        for child in node:
+            found = _find_focused(child, depth + 1, max_depth)
+            if found is not None:
+                return found
+    except Exception:
+        pass
+    return None
+
+
+def from_atspi():
+    """Read the focused application from the accessibility bus."""
+    global pyatspi
+    try:
+        import pyatspi  # noqa: F401  (module-global used by _find_focused)
+    except Exception:
+        return None
+
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+    except Exception:
+        return None
+
+    candidates = []
+    for app in desktop:
+        app_name = _clean(getattr(app, "name", ""))
+        if not app_name or app_name in SKIP_APPS:
+            continue
+        try:
+            frames = list(app)
+        except Exception:
+            continue
+        for frame in frames:
+            try:
+                state = frame.getState()
+            except Exception:
+                continue
+            focused = state.contains(pyatspi.STATE_FOCUSED)
+            active = state.contains(pyatspi.STATE_ACTIVE)
+            if not focused and not active:
+                continue
+            focused_child = False
+            if not focused:
+                try:
+                    focused_child = _find_focused(frame) is not None
+                except Exception:
+                    pass
+            # A frame that itself has focus is the strongest signal.
+            # A focused descendant means focus is inside this window.
+            score = (8 if focused else 0) + (4 if focused_child else 0)
+            if active:
+                score += 2
+            candidates.append((score, app_name, _clean(getattr(frame, "name", ""))))
+
+    if not candidates:
+        return None
+
+    # Stable sort: highest score first, then keep discovery order.
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _score, app_name, caption = candidates[0]
+
+    # XWayland applications are grouped under "mutter-x11-frames"; the real
+    # application name is normally the window caption in that case.
+    resource_class = caption if app_name == "mutter-x11-frames" else app_name
+    if not resource_class:
+        resource_class = caption
+
+    return {
+        "resourceClass": resource_class,
+        "caption": caption,
+        "isTerminal": is_terminal(resource_class, caption),
+        "source": "atspi",
+    }
+
+
+def from_x11():
+    """Last-resort fallback for X11 (not XWayland under Wayland)."""
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return None
+    try:
+        wid = subprocess.check_output(
+            ["xdotool", "getactivewindow"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).decode().strip()
+        if not wid:
+            return None
+        raw = subprocess.check_output(
+            ["xprop", "-id", wid, "WM_CLASS"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).decode()
+    except Exception:
+        return None
+
+    # WM_CLASS(STRING) = "instance", "Class"
+    parts = [p.strip().strip('"') for p in raw.split("=", 1)[-1].split(",")]
+    cls = next((p for p in reversed(parts) if p), "")
+    if not cls:
+        return None
+    return {
+        "resourceClass": cls,
+        "caption": "",
+        "isTerminal": is_terminal(cls),
+        "source": "x11",
+    }
+
+
+def main():
+    override = os.environ.get("UCP_ACTIVE_OVERRIDE")
+    if override:
+        sys.stdout.write(override)
+        return 0
+
+    data = from_agent() or from_atspi() or from_x11()
+    if not data:
+        return 1
+
+    # Normalize fields and make sure isTerminal is always present.
+    resource_class = _clean(data.get("resourceClass"))
+    caption = _clean(data.get("caption"))
+    terminal = bool(data.get("isTerminal")) or is_terminal(resource_class, caption)
+    result = {
+        "resourceClass": resource_class,
+        "caption": caption,
+        "isTerminal": terminal,
+    }
+    if data.get("source"):
+        result["source"] = data["source"]
+    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

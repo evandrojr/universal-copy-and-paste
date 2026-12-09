@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""ucp-gnome-setup — register UCP shortcuts and the optional Shell bridge.
+
+Idempotent. Safe to run after every login and after system updates.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio  # noqa: E402
+
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
+CUSTOM_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
+CUSTOM_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+
+SHORTCUTS = (
+    ("ucp-copy", "UCP: copiar universal (Super+C)", "<Super>c"),
+    ("ucp-cut", "UCP: recortar universal (Super+X)", "<Super>x"),
+    ("ucp-paste", "UCP: colar universal (Super+V)", "<Super>v"),
+)
+
+EXTENSION_UUID = "ucp-active-window@ucp.local"
+HOME = os.path.expanduser("~")
+BIN_DIR = os.path.join(HOME, ".local", "bin")
+
+
+def log(message):
+    print(f"   {message}")
+
+
+def settings(schema, path=None):
+    if path:
+        return Gio.Settings.new_with_path(schema, path)
+    return Gio.Settings.new(schema)
+
+
+def setup_accessibility():
+    try:
+        settings("org.gnome.desktop.interface").set_boolean("toolkit-accessibility", True)
+        Gio.Settings.sync()
+        log("acessibilidade (AT-SPI) habilitada")
+    except Exception as exc:
+        log(f"aviso: não foi possível habilitar AT-SPI: {exc}")
+
+
+def setup_shortcuts():
+    ucp = os.path.join(BIN_DIR, "ucp")
+    if not os.access(ucp, os.X_OK):
+        ucp = os.path.join(HOME, ".local", "share", "ucp", "bin", "ucp")
+
+    media = settings(MEDIA_KEYS)
+    paths = list(media.get_strv("custom-keybindings"))
+
+    # Remove previous UCP entries while keeping unrelated custom shortcuts.
+    keep = []
+    for path in paths:
+        if any(f"/{name}/" in path for name, _desc, _binding in SHORTCUTS):
+            continue
+        keep.append(path)
+    paths = keep
+
+    for name, description, binding in SHORTCUTS:
+        path = f"{CUSTOM_BASE}{name}/"
+        binding_settings = settings(CUSTOM_SCHEMA, path)
+        binding_settings.set_string("name", description)
+        binding_settings.set_string("command", f"{ucp} {name.removeprefix('ucp-')}")
+        binding_settings.set_string("binding", binding)
+        paths.append(path)
+
+    media.set_strv("custom-keybindings", paths)
+    Gio.Settings.sync()
+    log("atalhos registrados: Super+C, Super+X, Super+V")
+
+    # gsd-media-keys usually listens to dconf changes, but a restart makes
+    # sure the new shortcuts are grabbed immediately.
+    for unit in (
+        "org.gnome.SettingsDaemon.MediaKeys.service",
+        "gsd-media-keys.service",
+    ):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "try-restart", unit],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def setup_extension():
+    shell = settings("org.gnome.shell")
+    try:
+        if shell.get_boolean("disable-user-extensions"):
+            shell.set_boolean("disable-user-extensions", False)
+            log("extensões de usuário estavam desabilitadas; habilitadas")
+    except Exception:
+        pass
+
+    enabled = list(shell.get_strv("enabled-extensions"))
+    if EXTENSION_UUID not in enabled:
+        enabled.append(EXTENSION_UUID)
+        shell.set_strv("enabled-extensions", enabled)
+
+    disabled = [uuid for uuid in shell.get_strv("disabled-extensions")
+                if uuid != EXTENSION_UUID]
+    shell.set_strv("disabled-extensions", disabled)
+    Gio.Settings.sync()
+    log(f"extensão GNOME registrada: {EXTENSION_UUID} (ativa no próximo login)")
+
+
+def start_agent():
+    agent = os.path.join(HOME, ".local", "share", "ucp", "bin", "ucp-agent")
+    if not os.access(agent, os.X_OK):
+        return
+    try:
+        already = subprocess.run(
+            ["pgrep", "-f", agent],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0
+        if not already:
+            subprocess.Popen(
+                [agent, "-d"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            log("ucp-agent iniciado")
+    except Exception as exc:
+        log(f"aviso: não foi possível iniciar ucp-agent: {exc}")
+
+
+def main():
+    setup_accessibility()
+    setup_shortcuts()
+    setup_extension()
+    start_agent()
+    print()
+    print("GNOME configurado. Os atalhos Super+C/X/V já valem nesta sessão.")
+    print("A ponte nativa do GNOME (WM class) entra no próximo login;")
+    print("até lá a detecção usa AT-SPI.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

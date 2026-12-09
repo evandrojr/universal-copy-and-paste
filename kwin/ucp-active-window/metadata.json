@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Id": "ucp-active-window",
+        "Name": "UCP Active Window",
+        "Description": "Push the active window to the universal copy/paste agent",
+        "Version": "0.1.0",
+        "License": "MIT",
+        "ServiceTypes": [
+            "KWin/Script"
+        ]
+    },
+    "KPackageStructure": "KWin/Script",
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

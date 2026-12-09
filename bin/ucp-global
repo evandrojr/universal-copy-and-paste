@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# ucp-global — registra Super+C/X/V como atalhos globais via o portal
+# GlobalShortcuts (xdg-desktop-portal-kde) e dispara ucp copy/cut/paste
+# quando o usuário os aperta. Substitui o registro por script KWin (frágil).
+#
+# Uso: ucp-global [-d]   (daemon com -d)
+# Log em ~/.local/share/ucp/ucp-global.log
+import os
+import sys
+import signal
+import subprocess
+import time
+
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+BASE = os.path.expanduser("~/.local/share/ucp")
+LOG = os.path.join(BASE, "ucp-global.log")
+
+CMD_MAP = {
+    "ucp-copy": "copy",
+    "ucp-cut": "cut",
+    "ucp-paste": "paste",
+}
+
+DESC = {
+    "ucp-copy": "UCP: copiar universal (Super+C)",
+    "ucp-cut": "UCP: recortar universal (Super+X)",
+    "ucp-paste": "UCP: colar universal (Super+V)",
+}
+
+TRIGGER = {
+    "ucp-copy": "Meta+C",
+    "ucp-cut": "Meta+X",
+    "ucp-paste": "Meta+V",
+}
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+
+
+def spawn(args):
+    devnull = os.open(os.devnull, os.O_RDWR)
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        try:
+            os.execv(args[0], args)
+        except Exception:
+            os._exit(127)
+    return pid
+
+
+shortcuts = dbus.Array([], signature="(sa{sv})")
+for sid in CMD_MAP:
+    shortcuts.append(dbus.Struct(
+        (sid, dbus.Dictionary({
+            "description": dbus.String(DESC[sid]),
+            "preferred_trigger": dbus.String(TRIGGER[sid]),
+        }, signature="sv"))
+    ))
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+
+    obj = bus.get_object("org.freedesktop.portal.Desktop",
+                         "/org/freedesktop/portal/desktop")
+    gs = dbus.Interface(obj, "org.freedesktop.portal.GlobalShortcuts")
+
+    import uuid
+    tok = uuid.uuid4().hex[:12]
+
+    created = str(gs.CreateSession({
+        "handle_token": dbus.String("ucp_ses_%s" % tok),
+        "session_handle_token": dbus.String("ucp_ses_%s" % tok),
+    }))
+    log("CreateSession request=%s" % created)
+
+
+    def on_create(*a):
+        if len(a) < 1:
+            log("CreateSession resposta vazia: %r" % (a,))
+            return
+        code = a[0]
+        results = a[1] if len(a) > 1 else {}
+        if code != 0:
+            log("CreateSession FAIL code=%s results=%s" % (code, dict(results)))
+            loop.quit()
+            return
+        results = {k: v for k, v in results.items()}
+        log("CreateSession OK results keys=%s" % list(results.keys()))
+        sess = results.get("session") or results.get("session_handle")
+        if sess is None:
+            hs = results.get("session_handles")
+            sess = hs[0] if hs else None
+        sess = str(sess)
+        log("session=%s" % sess)
+
+        req_path = str(gs.BindShortcuts(sess, shortcuts, "", {
+            "handle_token": dbus.String("ucp_bind_%s" % tok),
+        }))
+        log("BindShortcuts request=%s" % req_path)
+
+        def on_bind(*b):
+            bc = b[0] if b else -1
+            br = b[1] if len(b) > 1 else {}
+            log("on_bind bruto len=%d %r" % (len(b), b))
+            if bc == 0:
+                log("BindShortcuts OK")
+            else:
+                log("BindShortcuts FAIL code=%s results=%s" % (bc, dict(br)))
+
+        bus.add_signal_receiver(on_bind,
+                                dbus_interface="org.freedesktop.portal.Request",
+                                path=req_path)
+
+        def on_activated(session_handle, shortcut_id, timestamp, options):
+            cmd = CMD_MAP.get(shortcut_id)
+            if not cmd:
+                log("activated desconhecido: %s" % shortcut_id)
+                return
+            log("ACTIVATED %s -> ucp %s" % (shortcut_id, cmd))
+            spawn([os.path.join(BASE, "bin", "ucp"), cmd])
+
+        bus.add_signal_receiver(on_activated,
+                                dbus_interface="org.freedesktop.portal.GlobalShortcuts",
+                                path=sess)
+
+    bus.add_signal_receiver(on_create,
+                            dbus_interface="org.freedesktop.portal.Request",
+                            path=created)
+
+    def shutdown(*_):
+        log("encerrando")
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    log("ucp-global pronto (3 atalhos)")
+    loop = GLib.MainLoop()
+    loop.run()
+
+
+if __name__ == "__main__":
+    if "-d" in sys.argv:
+        if os.fork() > 0:
+            os._exit(0)
+        os.setsid()
+        std = open(os.devnull, "w")
+        os.dup2(std.fileno(), 0)
+        os.dup2(std.fileno(), 1)
+        os.dup2(std.fileno(), 2)
+        pid = os.getpid()
+        with open(os.path.join(BASE, "ucp-global.pid"), "w") as f:
+            f.write("%d\n" % pid)
+        open(os.path.join(BASE, "ucp-global.pid"), "a").close()
+    main()
