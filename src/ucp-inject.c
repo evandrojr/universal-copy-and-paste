@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <time.h>
 #include <linux/uinput.h>
 #include <linux/input.h>
 
@@ -34,6 +35,13 @@ static void msleep(int ms) { usleep(ms * 1000); }
  * seat-wide, so our "c" press is swallowed while the physical "c" is down.
  * Query the kernel key state of every /dev/input/event* (EVIOCGKEY).
  */
+static long elapsed_ms(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
 static int keys_held(void)
 {
     int held = 0;
@@ -153,7 +161,7 @@ int main(int argc, char **argv) {
     int keys[16];
     int nkeys = 0;
     int hold_ms = 0;
-    int wait_ms = 300;
+    int wait_ms = 150;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hold-ms") && i + 1 < argc) {
@@ -266,17 +274,23 @@ int main(int argc, char **argv) {
 
     ioctl(fd, UI_DEV_SETUP, &usetup);
     ioctl(fd, UI_DEV_CREATE);
-    msleep(100);
-    if (wait_ms > 0) msleep(wait_ms);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
 
     if (chord_mode) {
-        /* Wait (max 1.5 s) for the user to release the shortcut keys. */
+        /* Wait (max 1.5 s) for the user to release the shortcut keys. This
+         * overlaps with the compositor picking up the new virtual device. */
         for (int waited = 0; waited < 1500 && keys_held(); waited += 10)
             msleep(10);
+        /* Ensure the compositor had wait_ms to enumerate the device. */
+        long left = wait_ms - elapsed_ms(&t0);
+        if (left > 0) msleep((int)left);
         for (int i = 0; i < nkeys; i++) ev_key(fd, keys[i], 1);
         msleep(delay_ms_arg);
         for (int i = nkeys - 1; i >= 0; i--) ev_key(fd, keys[i], 0);
     } else {
+        long left = wait_ms - elapsed_ms(&t0);
+        if (left > 0) msleep((int)left);
         for (size_t i = 0; i < strlen(text); i++) {
             unsigned char ch = text[i];
             unsigned int code;
