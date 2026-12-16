@@ -26,6 +26,34 @@ static int delay_ms_arg = 30;
 
 static void msleep(int ms) { usleep(ms * 1000); }
 
+/*
+ * True if any other input device still has a key held. UCP is fired by a
+ * Super+<key> shortcut on key press, so Super and C/X/V are usually still
+ * physically down when we inject. Two things break then: apps see
+ * Super+Ctrl+C and ignore it, and libinput/mutter count key presses
+ * seat-wide, so our "c" press is swallowed while the physical "c" is down.
+ * Query the kernel key state of every /dev/input/event* (EVIOCGKEY).
+ */
+static int keys_held(void)
+{
+    int held = 0;
+    for (int n = 0; n < 256 && !held; n++) {
+        char path[48];
+        unsigned char bits[KEY_MAX / 8 + 1];
+        snprintf(path, sizeof(path), "/dev/input/event%d", n);
+        int efd = open(path, O_RDONLY | O_NONBLOCK);
+        if (efd < 0) continue;
+        memset(bits, 0, sizeof(bits));
+        if (ioctl(efd, EVIOCGKEY(sizeof(bits)), bits) >= 0) {
+            /* keyboard keys only; ignore mouse buttons (BTN_MISC+) */
+            for (int k = 1; k < BTN_MISC && !held; k++)
+                if ((bits[k / 8] >> (k % 8)) & 1) held = 1;
+        }
+        close(efd);
+    }
+    return held;
+}
+
 static void syn(int fd) {
     struct input_event ev = {0};
     ev.type = EV_SYN;
@@ -242,6 +270,9 @@ int main(int argc, char **argv) {
     if (wait_ms > 0) msleep(wait_ms);
 
     if (chord_mode) {
+        /* Wait (max 1.5 s) for the user to release the shortcut keys. */
+        for (int waited = 0; waited < 1500 && keys_held(); waited += 10)
+            msleep(10);
         for (int i = 0; i < nkeys; i++) ev_key(fd, keys[i], 1);
         msleep(delay_ms_arg);
         for (int i = nkeys - 1; i >= 0; i--) ev_key(fd, keys[i], 0);
