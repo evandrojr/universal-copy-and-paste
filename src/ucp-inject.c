@@ -19,11 +19,14 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <dirent.h>
+#include <ctype.h>
+#include <limits.h>
 #include <linux/uinput.h>
 #include <linux/input.h>
 
 static struct uinput_setup usetup;
-static int delay_ms_arg = 30;
+static int delay_ms_arg = 20;
 
 static void msleep(int ms) { usleep(ms * 1000); }
 
@@ -42,15 +45,78 @@ static long elapsed_ms(const struct timespec *t0)
     return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
 }
 
+static int contains_ci(const char *haystack, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!nlen) return 1;
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int read_text_file(const char *path, char *buf, size_t size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, size - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return 1;
+}
+
+/*
+ * Only inspect real keyboards. Opening and closing every evdev device
+ * (buttons, touchpad, audio, virtual keyboards) is expensive: each close
+ * can cost milliseconds, adding >100 ms per shortcut. The sysfs name and
+ * capability bitmap identify keyboards cheaply without opening them.
+ */
+static int is_candidate_keyboard(const char *evname)
+{
+    char path[PATH_MAX], namebuf[256], cap[4096];
+    static const char *skip[] = {
+        "ucp-inject", "virtual", "uinput", "ydotoold", "rustdesk", "fake", NULL
+    };
+
+    snprintf(path, sizeof(path), "/sys/class/input/%s/device/name", evname);
+    if (!read_text_file(path, namebuf, sizeof(namebuf))) return 0;
+    for (int i = 0; skip[i]; i++)
+        if (contains_ci(namebuf, skip[i])) return 0;
+
+    snprintf(path, sizeof(path), "/sys/class/input/%s/device/capabilities/key", evname);
+    if (!read_text_file(path, cap, sizeof(cap))) return 0;
+    /* The bitmap is printed highest word first; the last token is the word
+       for key codes 0..63, where KEY_C (46) identifies a keyboard. */
+    char *last = NULL, *tok = strtok(cap, " \t\r\n");
+    while (tok) { last = tok; tok = strtok(NULL, " \t\r\n"); }
+    if (!last) return 0;
+    unsigned long long word0 = strtoull(last, NULL, 16);
+    return (word0 & (1ULL << (KEY_C % 64))) != 0;
+}
+
 static int keys_held(void)
 {
     int held = 0;
-    for (int n = 0; n < 256 && !held; n++) {
-        char path[48];
-        unsigned char bits[KEY_MAX / 8 + 1];
-        snprintf(path, sizeof(path), "/dev/input/event%d", n);
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return 0;
+
+    struct dirent *de;
+    while (!held && (de = readdir(dir))) {
+        const char *name = de->d_name;
+        if (strncmp(name, "event", 5) || !isdigit((unsigned char)name[5]))
+            continue;
+        if (!is_candidate_keyboard(name)) continue;
+
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "/dev/input/%s", name);
         int efd = open(path, O_RDONLY | O_NONBLOCK);
         if (efd < 0) continue;
+        unsigned char bits[KEY_MAX / 8 + 1];
         memset(bits, 0, sizeof(bits));
         if (ioctl(efd, EVIOCGKEY(sizeof(bits)), bits) >= 0) {
             /* keyboard keys only; ignore mouse buttons (BTN_MISC+) */
@@ -59,6 +125,7 @@ static int keys_held(void)
         }
         close(efd);
     }
+    closedir(dir);
     return held;
 }
 
@@ -161,7 +228,7 @@ int main(int argc, char **argv) {
     int keys[16];
     int nkeys = 0;
     int hold_ms = 0;
-    int wait_ms = 150;
+    int wait_ms = 80;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hold-ms") && i + 1 < argc) {
@@ -347,7 +414,7 @@ int main(int argc, char **argv) {
     if (hold_ms > 0) sleep(hold_ms / 1000 + (hold_ms % 1000 ? 1 : 0));
 
     /* Give the compositor a moment to deliver the last events. */
-    msleep(100);
+    msleep(20);
     ioctl(fd, UI_DEV_DESTROY);
     close(fd);
     return 0;

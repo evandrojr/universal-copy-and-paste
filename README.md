@@ -80,6 +80,7 @@ atalhos em *System Settings → Shortcuts → Custom Shortcuts*.
 tests/test-injector.sh       # valida a injeção uinput no kernel (evtest)
 tests/test-xvfb.sh           # valida lógica + entrega numa tela virtual (Xvfb)
 tests/test-live-session.sh   # valida a sessão atual (não injeta por padrão)
+tests/test-embedded-terminal.sh  # heurístico de terminal embutido (Orca)
 ```
 
 Para um teste real de digitação (escreve `ucp-live-test` na janela focada):
@@ -99,10 +100,19 @@ ucp-active               # mostra a janela ativa em JSON
 
 - `Super+Ctrl+V` (histórico de clipboard) não faz parte do projeto: no KDE o
   Klipper cuida disso; no GNOME, use o histórico do próprio aplicativo.
-- Requer: gcc, libdbus-1-dev, python3-pyatspi e acesso a `/dev/uinput`
-  (grupo `input` ou regra udev).
+- Requer: gcc, libdbus-1-dev, python3-pyatspi, `wl-clipboard` (e `xclip` em
+  X11) e acesso a `/dev/uinput` (grupo `input` ou regra udev).
 - Em terminais, o acorde com `Shift` evita que `Ctrl+C` interrompa o processo
   em execução. Por isso o projeto nunca injeta `Ctrl+C` quando não sabe qual é
   a janela ativa.
+- **Terminal embutido** (ex.: Orca): o AT-SPI reporta o app (`orca-ide`), não
+  o painel de terminal, então a detecção normal diria "não é terminal". Para
+  copiar nesses apps, o `ucp` tenta `Ctrl+Shift+C` e só recorre a `Ctrl+C` se
+  a área de transferência não mudar (caso típico: foco no editor). Sem
+  seleção no terminal, o comportamento é o de antes. A lista está em
+  `~/.config/ucp/config` (`EMBEDDED_TERMINAL_APPS`; vazio desliga). O colar
+  usa `Ctrl+V`, que funciona no terminal e no editor. A confirmação não usa
+  espera fixa: consulta a área de transferência em intervalos curtos e sai
+  assim que ela muda.
 - A extensão do GNOME é opcional: sem ela o `ucp` continua funcionando via
   AT-SPI.

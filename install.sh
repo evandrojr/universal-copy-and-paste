@@ -44,7 +44,7 @@ if command -v apt-get >/dev/null 2>&1; then
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
         gcc pkg-config libdbus-1-dev \
         python3-dbus python3-gi python3-pyatspi \
-        acl evtest wl-clipboard x11-utils xdotool xvfb xterm >/dev/null
+        acl evtest wl-clipboard xclip x11-utils xdotool xvfb xterm >/dev/null
 else
     echo "   apt-get não encontrado; instale manualmente: gcc, libdbus-1-dev, python3-pyatspi"
 fi
@@ -66,6 +66,23 @@ chmod +x "$INSTALL_DIR/bin/ucp" "$INSTALL_DIR/bin/ucp-active" \
     "$INSTALL_DIR/bin/ucp-gnome-setup"
 if [[ -f "$INSTALL_DIR/bin/ucp-global" ]]; then
     chmod +x "$INSTALL_DIR/bin/ucp-global"
+fi
+
+echo "==> Configuração do ucp..."
+mkdir -p "$HOME/.config/ucp"
+CONFIG="$HOME/.config/ucp/config"
+if [[ ! -f "$CONFIG" ]]; then
+    cat >"$CONFIG" <<'EOF'
+# Apps com terminal embutido na mesma janela (ex.: "orca-ide"). O AT-SPI
+# reporta o app, não o painel de terminal. Para copiar nesses apps, o ucp
+# tenta o acorde de terminal (Ctrl+Shift+C) e só usa o acorde do app
+# (Ctrl+C) se a área de transferência não mudar (foco no editor).
+# Separar por espaços. Vazio desliga o heurístico.
+EMBEDDED_TERMINAL_APPS="orca-ide"
+EOF
+    echo "   Criado $CONFIG"
+else
+    echo "   Configuração existente mantida: $CONFIG"
 fi
 
 mkdir -p "$BIN_DIR"

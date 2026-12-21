@@ -59,6 +59,71 @@ desktop_is_wayland() {
     [[ "${XDG_SESSION_TYPE:-}" == "wayland" || -n "${WAYLAND_DISPLAY:-}" ]]
 }
 
+# Apps that contain a terminal inside the same window. AT-SPI reports the
+# application (e.g. "orca-ide"), not the terminal pane, so the normal
+# detection says "not a terminal" and would send Ctrl+C, which interrupts
+# the running command. For those apps, copy tries the terminal chord first
+# and falls back to the app chord only when the clipboard does not change
+# (focus is in the editor, or there was no terminal selection).
+EMBEDDED_TERMINAL_APPS="${UCP_EMBEDDED_TERMINAL_APPS:-orca-ide}"
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/ucp/config"
+if [[ -r "$CONFIG_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+fi
+
+is_embedded_terminal_app() {
+    local text t
+    for text in "$@"; do
+        [[ -n "$text" ]] || continue
+        text="$(printf '%s' "$text" | tr 'A-Z' 'a-z')"
+        for t in $EMBEDDED_TERMINAL_APPS; do
+            [[ "$text" == *"$t"* ]] && return 0
+        done
+    done
+    return 1
+}
+
+clipboard_fp() {
+    if command -v wl-paste >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        wl-paste 2>/dev/null | sha256sum
+    elif command -v xclip >/dev/null 2>&1; then
+        xclip -o -selection clipboard 2>/dev/null | sha256sum
+    else
+        return 1
+    fi
+}
+
+# Poll the clipboard briefly instead of sleeping a fixed 200 ms. Most apps
+# update the selection within a few milliseconds after the chord, so the
+# first check returns immediately.
+clipboard_changed() {
+    local before="$1" after="" tries="${UCP_CLIPBOARD_TRIES:-3}"
+    while :; do
+        if after="$(clipboard_fp)" && [[ "$before" != "$after" ]]; then
+            return 0
+        fi
+        (( tries-- > 1 )) || return 1
+        sleep 0.02
+    done
+}
+
+inject_chord() {
+    local chord="$1"
+    if [[ -n "${UCP_INJECT:-}" ]]; then
+        # Intentionally word-split: the override is a command plus arguments.
+        # shellcheck disable=SC2086
+        $UCP_INJECT $chord
+    elif [[ -x "$INJECT_BIN" && -w /dev/uinput ]]; then
+        "$INJECT_BIN" $chord
+    elif ! desktop_is_wayland && command -v xdotool >/dev/null 2>&1; then
+        xdotool key --clearmodifiers $chord
+    else
+        return 1
+    fi
+}
+
 dbus_str() {
     timeout 1 dbus-send --session --print-reply --dest="$SERVICE" "$PATH_OBJ" "$IFACE.$1" 2>/dev/null \
         | sed -n 's/^[[:space:]]*string "\(.*\)"/\1/p' | head -1
@@ -154,9 +219,26 @@ json_true() {
     printf '%s' "$data" | grep -Eq "\"$key\"[[:space:]]*:[[:space:]]*true"
 }
 
+ucp_log() {
+    local state_dir="${XDG_STATE_HOME:-$HOME/.local/share}/ucp"
+    local log="$state_dir/ucp.log"
+    [[ -d "$state_dir" ]] || return 0
+    local size=0
+    if [[ -f "$log" ]]; then
+        size="$(stat -c %s "$log" 2>/dev/null || echo 0)"
+    fi
+    if (( size > 262144 )); then
+        tail -n 200 "$log" >"$log.tmp" 2>/dev/null && mv "$log.tmp" "$log" || rm -f "$log.tmp"
+    fi
+    printf '%s cmd=%s class=%s term=%s chord="%s" source=%s caption=%s\n' \
+        "$(date '+%F %T')" "$cmd" "${cls:-none}" "$term" "${chord:-?}" "${src:-?}" \
+        "$(printf '%s' "$caption" | tr '\n\r' '  ' | cut -c1-120)" >>"$log" 2>/dev/null || true
+}
+
 json="$(get_active_json)"
 cls="$(json_get resourceClass "$json")"
 caption="$(json_get caption "$json")"
+src="$(json_get source "$json")"
 term=0
 if json_true isTerminal "$json" || is_terminal "$cls" "$caption"; then
     term=1
@@ -175,6 +257,7 @@ if [[ -z "$cls" ]] && ! desktop_is_wayland; then
 fi
 
 if [[ -z "$cls" ]]; then
+    ucp_log
     if [[ "${UCP_DRYRUN:-0}" == "1" ]]; then
         printf 'class=none cmd=%s chord=unknown\n' "$cmd"
         exit 0
@@ -198,6 +281,35 @@ else
         paste) chord="ctrl v" ;;
     esac
 fi
+
+# Embedded terminal (e.g. Orca's terminal pane): AT-SPI reports the app,
+# not the pane. For copy, try the terminal chord; if the clipboard does not
+# change, focus is in the editor and we use the app chord instead.
+if [[ "$cmd" == copy && "$term" == "0" ]] && is_embedded_terminal_app "$cls" "$caption"; then
+    chord="ctrl shift c"
+    if [[ "${UCP_DRYRUN:-0}" == "1" ]]; then
+        printf 'class=%s cmd=%s chord=%s (embedded terminal; fallback ctrl c if clipboard unchanged)\n' "$cls" "$cmd" "$chord"
+        exit 0
+    fi
+    if before="$(clipboard_fp)"; then
+        ucp_log
+        if inject_chord "$chord"; then
+            if clipboard_changed "$before"; then
+                exit 0
+            fi
+        else
+            exit 1
+        fi
+        chord="ctrl c"
+        ucp_log
+        inject_chord "$chord" || exit 1
+        exit 0
+    fi
+    # Clipboard not readable: keep the previous behavior (app chord).
+    chord="ctrl c"
+fi
+
+ucp_log
 
 if [[ "${UCP_DRYRUN:-0}" == "1" ]]; then
     printf 'class=%s cmd=%s chord=%s\n' "${cls:-none}" "$cmd" "$chord"
